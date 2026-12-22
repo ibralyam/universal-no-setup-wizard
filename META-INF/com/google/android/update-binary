@@ -1,0 +1,134 @@
+#!/sbin/sh
+# NoSetupWizard Universal - TWRP/OrangeFox/PBRP flashable, Android 8.1+ (text and ABX settings).
+# Marks setup as complete by editing ONLY these keys in /data/system/users/0:
+#   settings_global.xml  device_provisioned=1
+#   settings_secure.xml  user_setup_complete=1
+#   settings_system.xml  setup_wizard_has_run=1
+# Everything else in those files is left byte-for-byte as it was.
+
+OUTFD=$2
+ZIPFILE=$3
+DATA=${NSW_DATA:-/data}
+W=${NSW_WORK:-/tmp/nsw}
+TS=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)
+LOG=$W/install.log
+
+ui_print() {
+  printf 'ui_print %s\nui_print\n' "$1" >> /proc/self/fd/$OUTFD
+  printf '%s\n' "$1" >> "$LOG"
+}
+abort() { ui_print "ERROR: $1"; cleanup; exit 1; }
+
+MOUNTED_BY_US=0
+cleanup() {
+  [ -d "$DATA/local/tmp" ] && cp "$LOG" "$DATA/local/tmp/nsw-install.log" 2>/dev/null
+  sync
+  if [ "$MOUNTED_BY_US" = 1 ] && [ -z "$NSW_TEST" ]; then umount "$DATA" 2>/dev/null; fi
+}
+
+mkdir -p "$W/bin"; : > "$LOG"
+ui_print "================================"
+ui_print " NoSetupWizard Universal"
+ui_print " Android 8.1+  (text + ABX XML)"
+ui_print "================================"
+
+# ---- 1. extract and pick a binary that runs here -------------------------------
+unzip -o "$ZIPFILE" 'bin/*' 'files/*' -d "$W" >/dev/null 2>&1 || abort "cannot unzip package"
+chmod 755 "$W"/bin/* 2>/dev/null
+case "$(uname -m)" in
+  aarch64|arm64|armv8*) CAND="arm64 arm" ;;
+  arm*)                 CAND="arm" ;;
+  x86_64|amd64)         CAND="x86_64 x86" ;;
+  i?86|x86)             CAND="x86" ;;
+  *)                    CAND="arm64 arm x86_64 x86" ;;
+esac
+NSW=
+for c in $CAND; do
+  "$W/bin/nsw-$c" help >/dev/null 2>&1
+  if [ $? -eq 2 ]; then NSW="$W/bin/nsw-$c"; ui_print "- tool: nsw-$c ($(uname -m))"; break; fi
+done
+[ -n "$NSW" ] || abort "no compatible helper binary for $(uname -m)"
+
+# ---- 2. mount /data read-write -------------------------------------------------
+if [ -z "$NSW_TEST" ]; then
+  if ! grep -q " $DATA " /proc/mounts 2>/dev/null; then
+    mount "$DATA" 2>/dev/null || mount -o rw "$DATA" 2>/dev/null
+    if ! grep -q " $DATA " /proc/mounts 2>/dev/null; then
+      for dev in /dev/block/bootdevice/by-name/userdata /dev/block/by-name/userdata; do
+        [ -e "$dev" ] || continue
+        for fs in f2fs ext4; do mount -t $fs -o rw "$dev" "$DATA" 2>/dev/null && break 2; done
+      done
+    fi
+    grep -q " $DATA " /proc/mounts 2>/dev/null && MOUNTED_BY_US=1
+  fi
+  grep -q " $DATA " /proc/mounts 2>/dev/null || abort "cannot mount /data"
+  if ! ( touch "$DATA/.nsw_w" && rm -f "$DATA/.nsw_w" ) 2>/dev/null; then
+    mount -o remount,rw "$DATA" 2>/dev/null
+    ( touch "$DATA/.nsw_w" && rm -f "$DATA/.nsw_w" ) 2>/dev/null || abort "/data is read-only"
+  fi
+fi
+
+# ---- 3. locate the primary user's settings -------------------------------------
+U0=$DATA/system/users/0
+if [ ! -f "$U0/settings_secure.xml" ] && [ ! -f "$U0/settings_global.xml" ]; then
+  if [ -d "$DATA/system" ] && [ -z "$(ls "$DATA/system" 2>/dev/null)" ] || [ ! -d "$DATA/system" ]; then
+    FRESH=1
+  elif [ -d "$DATA/system/users" ]; then
+    FRESH=1   # users dir exists but SettingsProvider never wrote its files
+  else
+    ui_print "! /data/system looks unreadable (encrypted?)."
+    ui_print "  Decrypt /data in recovery first (enter PIN/password), then flash again."
+    abort "settings not readable"
+  fi
+  ui_print "- ROM has not booted yet: no settings files to patch."
+  ui_print "  (Creating them here would make SettingsProvider skip its defaults.)"
+  if [ -d "$DATA/adb" ]; then
+    mkdir -p "$DATA/adb/service.d" && cp "$W/files/nsw-boot.sh" "$DATA/adb/service.d/nsw-boot.sh" && chmod 755 "$DATA/adb/service.d/nsw-boot.sh"
+    ui_print "- root manager found: installed one-shot boot hook (service.d)."
+    ui_print "  It sets the flags on first boot, then deletes itself."
+  else
+    ui_print "- no root manager: boot the ROM once (setup screen appears),"
+    ui_print "  reboot to recovery, flash this zip again."
+  fi
+  cleanup; ui_print "Done."; exit 0
+fi
+
+# ---- 4. patch (with backup + rollback) -----------------------------------------
+BK=$DATA/local/tmp/nsw-backup-$TS
+mkdir -p "$BK" 2>/dev/null || BK=$W/backup
+mkdir -p "$W/rollback" "$BK"
+FAILED=0
+
+patch_one() {  # file key
+  f=$1; k=$2
+  [ -f "$f" ] || { ui_print "- skip $(basename "$f") (absent)"; return 0; }
+  rm -f "$f.bak" 2>/dev/null          # a stale .bak would be restored over our edit
+  fmt=text; [ "$(head -c 3 "$f" 2>/dev/null)" = "ABX" ] && fmt=ABX
+  cp -p "$f" "$BK/$(basename "$f")" 2>/dev/null
+  cp "$f" "$W/rollback/$(basename "$f")"
+  out=$("$NSW" set "$f" "$k" 1 2>&1); rc=$?
+  if [ $rc -ne 0 ]; then
+    ui_print "! $(basename "$f") [$fmt]: failed rc=$rc $out -> restoring"
+    cat "$W/rollback/$(basename "$f")" > "$f"; FAILED=1; return 1
+  fi
+  ui_print "- $(basename "$f") [$fmt] $k=1 ($out)"
+}
+
+patch_one "$U0/settings_global.xml" device_provisioned
+patch_one "$U0/settings_secure.xml" user_setup_complete
+patch_one "$U0/settings_system.xml" setup_wizard_has_run
+
+ui_print "- verify:"
+for p in "settings_global.xml device_provisioned" "settings_secure.xml user_setup_complete"; do
+  set -- $p
+  [ -f "$U0/$1" ] || { ui_print "  $1: MISSING (not patched)"; FAILED=1; continue; }
+  v=$("$NSW" get "$U0/$1" "$2" 2>/dev/null)
+  ui_print "  $2 = ${v:-?}"
+  [ "$v" = "1" ] || FAILED=1
+done
+
+ui_print "- backup: $BK"
+cleanup
+if [ $FAILED -ne 0 ]; then ui_print "Finished WITH PROBLEMS. See log: /data/local/tmp/nsw-install.log"; exit 1; fi
+ui_print "Done. Reboot system."
+exit 0
