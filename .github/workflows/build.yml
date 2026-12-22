@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install toolchain
+        run: |
+          pip install ziglang==0.17.1
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user-static zip
+          curl -fsSL -o "$RUNNER_TEMP/ccl_abx.py" \
+            https://raw.githubusercontent.com/cclgroupltd/android-bits/main/ccl_abx/ccl_abx.py
+
+      - name: Unit tests (host build, ASan + UBSan, reference ABX parser)
+        run: |
+          gcc -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -o "$RUNNER_TEMP/nsw_dbg" src/nsw.c
+          ASAN_OPTIONS=detect_leaks=0 python3 tests/test_tool.py "$RUNNER_TEMP/nsw_dbg" "$RUNNER_TEMP"
+
+      - name: Build zip
+        run: ./build.sh
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('ci-{0}', github.run_number) }}
+
+      - name: Run every shipped binary (arm/arm64 under qemu)
+        run: |
+          for a in x86_64 x86 arm64 arm; do
+            echo "== nsw-$a"
+            python3 tests/test_tool.py "bin/nsw-$a" "$RUNNER_TEMP" | tail -1
+          done
+
+      - name: Installer simulation (fake /data, dash)
+        run: |
+          sudo apt-get install -y -q dash
+          dash tests/test_install.sh dist/*.zip dash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NoSetupWizard-Universal
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: NoSetupWizard-Universal
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
